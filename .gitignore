@@ -19,3 +19,6 @@ yellow-sticky-traps-dataset*.zip
 /dynamic_budgeted_scale_145m.ipynb
 /dynamic_scale_145m_results.json
 /tinystories_*.json
+
+# Временные проверки и вспомогательные скрипты.
+/trash/
