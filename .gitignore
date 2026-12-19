@@ -22,3 +22,8 @@ yellow-sticky-traps-dataset*.zip
 
 # Временные проверки и вспомогательные скрипты.
 /trash/
+
+# Исходный комплект ДЗ4 и локальные отладочные результаты.
+/hw4_students/
+/runs_hw4/
+/artifacts/hw4/fast/
