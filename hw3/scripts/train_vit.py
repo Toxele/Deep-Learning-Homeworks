@@ -1,0 +1,355 @@
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import timm
+import torch
+import torch.nn as nn
+from datasets import Dataset as HFDataset
+from datasets import load_dataset
+from PIL import Image
+from sklearn.metrics import ConfusionMatrixDisplay, confusion_matrix
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.utils.data import DataLoader, Dataset
+from torchvision import transforms
+from torchvision.transforms import InterpolationMode
+
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
+EUROSAT_CLASSES = [
+    "AnnualCrop",
+    "Forest",
+    "HerbaceousVegetation",
+    "Highway",
+    "Industrial",
+    "Pasture",
+    "PermanentCrop",
+    "Residential",
+    "River",
+    "SeaLake",
+]
+NUM_CLASSES = len(EUROSAT_CLASSES)
+RESULTS_DIR = Path("results")
+
+
+class HFImageDataset(Dataset):
+    def __init__(
+        self,
+        hf_dataset: HFDataset,
+        transform: Callable[[Image.Image], torch.Tensor] | None = None,
+    ) -> None:
+        self.ds = hf_dataset
+        self.transform = transform
+
+    def __len__(self) -> int:
+        return len(self.ds)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, int]:
+        item = self.ds[idx]
+        image = item["image"].convert("RGB")
+        if self.transform is not None:
+            image = self.transform(image)
+        return (image, item["label"])
+
+
+def get_pretrained_vit(num_classes: int, freeze_backbone: bool = True) -> nn.Module:
+    model = timm.create_model("vit_tiny_patch16_224", pretrained=True)
+    model.head = nn.Linear(model.head.in_features, num_classes)
+
+    if freeze_backbone:
+        for name, parameter in model.named_parameters():
+            parameter.requires_grad_(name.startswith("head."))
+
+    total = sum(parameter.numel() for parameter in model.parameters())
+    trainable = sum(
+        parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+    )
+    print(f"Total parameters:     {total:,}")
+    print(f"Trainable parameters: {trainable:,} ({100 * trainable / total:.3f}%)")
+
+    return model
+
+
+def _build_transforms(img_size: int) -> tuple[transforms.Compose, transforms.Compose]:
+    train_transform = transforms.Compose(
+        [
+            transforms.Resize(img_size, interpolation=InterpolationMode.BILINEAR),
+            transforms.RandomHorizontalFlip(),
+            transforms.RandomVerticalFlip(),
+            transforms.ColorJitter(brightness=0.2, contrast=0.2),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ]
+    )
+    eval_transform = transforms.Compose(
+        [
+            transforms.Resize(img_size, interpolation=InterpolationMode.BILINEAR),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ]
+    )
+    return (train_transform, eval_transform)
+
+
+def get_dataloaders(
+    batch_size: int = 64, img_size: int = 224, num_workers: int = 2
+) -> tuple[DataLoader, DataLoader, DataLoader]:
+    dataset = load_dataset("timm/eurosat-rgb")
+    train_transform, eval_transform = _build_transforms(img_size)
+    loaders = []
+
+    for split in ["train", "validation", "test"]:
+        is_train = split == "train"
+        transform = train_transform if is_train else eval_transform
+        wrapped = HFImageDataset(dataset[split], transform=transform)
+        loaders.append(
+            DataLoader(
+                wrapped,
+                batch_size=batch_size,
+                shuffle=is_train,
+                drop_last=is_train,
+                num_workers=num_workers,
+                pin_memory=torch.cuda.is_available(),
+            )
+        )
+
+    return tuple(loaders)
+
+
+def set_seed(seed: int) -> None:
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+@torch.no_grad()
+def evaluate(
+    model: nn.Module, loader: DataLoader, criterion: nn.Module, device: str
+) -> tuple[float, float]:
+    model.eval()
+    total_loss = 0.0
+    total_correct = 0
+    total_samples = 0
+    for images, labels in loader:
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+        logits = model(images)
+        loss = criterion(logits, labels)
+        total_loss += loss.item() * images.size(0)
+        preds = logits.argmax(dim=1)
+        total_correct += (preds == labels).sum().item()
+        total_samples += images.size(0)
+    avg_loss = total_loss / total_samples
+    accuracy = total_correct / total_samples
+    return (avg_loss, accuracy)
+
+
+@torch.no_grad()
+def collect_predictions(
+    model: nn.Module, loader: DataLoader, device: str
+) -> tuple[np.ndarray, np.ndarray]:
+    model.eval()
+    all_preds = []
+    all_labels = []
+    for images, labels in loader:
+        images = images.to(device, non_blocking=True)
+        logits = model(images)
+        preds = logits.argmax(dim=1).cpu().numpy()
+        all_preds.append(preds)
+        all_labels.append(labels.numpy())
+    return (np.concatenate(all_preds), np.concatenate(all_labels))
+
+
+def train(
+    model: nn.Module,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    epochs: int = 10,
+    lr: float = 0.001,
+    device: str = "cuda",
+    seed: int = 42,
+) -> dict:
+    if epochs < 1:
+        raise ValueError("epochs must be positive")
+
+    set_seed(seed)
+    model = model.to(device)
+    criterion = nn.CrossEntropyLoss()
+    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    optimizer = AdamW(parameters, lr=lr, weight_decay=0.01)
+    scheduler = CosineAnnealingLR(optimizer, T_max=epochs)
+    history = {"train_loss": [], "val_loss": [], "val_acc": []}
+
+    for epoch in range(epochs):
+        model.train()
+        running_loss = 0.0
+        seen = 0
+
+        for images, labels in train_loader:
+            images = images.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+
+            loss = criterion(model(images), labels)
+            loss.backward()
+            optimizer.step()
+
+            running_loss += loss.item() * labels.size(0)
+            seen += labels.size(0)
+
+        if seen == 0:
+            raise ValueError("train_loader has no batches. Check batch_size and drop_last")
+
+        scheduler.step()
+        val_loss, val_acc = evaluate(model, val_loader, criterion, device)
+        history["train_loss"].append(running_loss / seen)
+        history["val_loss"].append(val_loss)
+        history["val_acc"].append(val_acc)
+        print(
+            f"Epoch {epoch + 1}/{epochs}: train_loss={running_loss / seen:.4f}, "
+            f"val_loss={val_loss:.4f}, val_acc={val_acc:.4f}"
+        )
+
+    return history
+
+
+def save_loss_curve(history: dict, path: Path) -> None:
+    epochs = range(1, len(history["train_loss"]) + 1)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
+    ax1.plot(epochs, history["train_loss"], marker="o", label="Train loss")
+    ax1.plot(epochs, history["val_loss"], marker="s", label="Val loss")
+    ax1.set_xlabel("Epoch")
+    ax1.set_ylabel("Loss")
+    ax1.set_title("Training / Validation Loss")
+    ax1.legend()
+    ax1.grid(True, alpha=0.3)
+    ax2.plot(epochs, history["val_acc"], marker="o", color="green", label="Val accuracy")
+    ax2.set_xlabel("Epoch")
+    ax2.set_ylabel("Accuracy")
+    ax2.set_title("Validation Accuracy")
+    accuracy_min = max(0.0, min(history["val_acc"]) - 0.02)
+    accuracy_max = min(1.0, max(history["val_acc"]) + 0.02)
+    ax2.set_ylim(accuracy_min, accuracy_max)
+    ax2.legend()
+    ax2.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def save_confusion_matrix(
+    preds: np.ndarray, labels: np.ndarray, class_names: list[str], path: Path
+) -> None:
+    cm = confusion_matrix(labels, preds)
+    fig, ax = plt.subplots(figsize=(10, 8))
+    disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=class_names)
+    disp.plot(cmap="Blues", xticks_rotation=45, ax=ax, colorbar=True)
+    ax.set_title("Confusion Matrix (Test Set)")
+    plt.tight_layout()
+    plt.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Fine-tune ViT-Tiny on EuroSAT.")
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=0.001)
+    parser.add_argument("--img-size", type=int, default=224)
+    parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu"
+    )
+    parser.add_argument(
+        "--unfreeze-backbone",
+        action="store_true",
+        default=False,
+        help="Train full model instead of head only.",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    set_seed(args.seed)
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"Device: {args.device}")
+    print(f"Seed:   {args.seed}")
+    print(f"Epochs: {args.epochs}, batch_size: {args.batch_size}, lr: {args.lr}")
+    print("-" * 60)
+    train_loader, val_loader, test_loader = get_dataloaders(
+        batch_size=args.batch_size, img_size=args.img_size, num_workers=args.num_workers
+    )
+    model = get_pretrained_vit(num_classes=NUM_CLASSES, freeze_backbone=not args.unfreeze_backbone)
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print("-" * 60)
+    print("Starting training...")
+    start_time = time.time()
+    history = train(
+        model=model,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        epochs=args.epochs,
+        lr=args.lr,
+        device=args.device,
+        seed=args.seed,
+    )
+    training_time_sec = time.time() - start_time
+    print(f"Training finished in {training_time_sec:.1f} sec.")
+    print("-" * 60)
+    print("Evaluating on test set...")
+    criterion = nn.CrossEntropyLoss()
+    test_loss, test_acc = evaluate(model, test_loader, criterion, args.device)
+    print(f"Test loss: {test_loss:.4f} | Test accuracy: {test_acc:.4f}")
+    print("Building confusion matrix...")
+    preds, labels = collect_predictions(model, test_loader, args.device)
+    save_confusion_matrix(preds, labels, EUROSAT_CLASSES, RESULTS_DIR / "confusion_matrix.png")
+    print("Saving artifacts...")
+    metrics = {
+        "train_loss": history["train_loss"],
+        "val_loss": history["val_loss"],
+        "val_acc": history["val_acc"],
+        "test_acc": test_acc,
+        "test_loss": test_loss,
+        "num_trainable_params": trainable_params,
+        "total_params": total_params,
+        "training_time_sec": round(training_time_sec, 1),
+        "config": {
+            "epochs": args.epochs,
+            "batch_size": args.batch_size,
+            "lr": args.lr,
+            "img_size": args.img_size,
+            "seed": args.seed,
+            "freeze_backbone": not args.unfreeze_backbone,
+            "model": "vit_tiny_patch16_224",
+            "dataset": "timm/eurosat-rgb",
+        },
+    }
+    with open(RESULTS_DIR / "metrics.json", "w") as f:
+        json.dump(metrics, f, indent=2)
+    save_loss_curve(history, RESULTS_DIR / "loss_curve.png")
+    torch.save(model.state_dict(), RESULTS_DIR / "model.pt")
+    print("-" * 60)
+    print(f"Done. Artifacts saved to {RESULTS_DIR.resolve()}/")
+    print(f"  - metrics.json         (test_acc = {test_acc:.4f})")
+    print("  - loss_curve.png")
+    print("  - confusion_matrix.png")
+    checkpoint_mb = (RESULTS_DIR / "model.pt").stat().st_size / 1e6
+    print(f"  - model.pt             (~{checkpoint_mb:.1f} MB)")
+
+
+if __name__ == "__main__":
+    main()
